@@ -5,7 +5,7 @@ blueprint:
     Synchronizes the average of external temperature readings calculated in
     Home Assistant with one or more SONOFF TRVZB, TRV-ZBT, TRV-ZBL, or TP-WGZBA devices
     through ZHA or Zigbee2MQTT. Enable external temperature mode on each
-    target before use.
+    target and assign a dedicated date-and-time helper to each source before use.
   domain: automation
   homeassistant:
     min_version: 2025.10.0
@@ -36,6 +36,11 @@ blueprint:
           filter:
             domain: sensor
             device_class: temperature
+    source_helpers:
+      name: Source timestamp helpers
+      description: Map each selected sensor to a dedicated Date and/or time helper with both date and time enabled. Initialize helpers to yesterday and do not share them with other sources or automations.
+      selector:
+        object:
     target_devices:
       name: SONOFF thermostatic devices
       description: Select devices with external temperature mode enabled. TRV-ZBL requires a compatible ZHA device handler or Zigbee2MQTT converter.
@@ -73,6 +78,7 @@ variables:
   selected_targets: !input target_devices
   target_devices: "{{ ([selected_targets] if selected_targets is string else selected_targets) | unique | list }}"
   source_entities: !input source_entities
+  source_helpers: !input source_helpers
   source_timeout: !input source_timeout
   notify_source_offline: !input notify_source_offline
   # Profiles describe device differences; averaging, notifications and fan-out stay shared.
@@ -175,6 +181,63 @@ conditions:
                       and is_number(trigger.event.data.new_state.state)))) }}
 
 actions:
+  - variables:
+      # Remember reports before an attribute write replaces their last_reported timestamp.
+      source_samples: &source_samples >
+        {% set ns = namespace(rows=[]) %}
+        {% for entity in source_entities | unique | list if entity not in target_entities %}
+          {% set source = states[entity] %}
+          {% set unit = state_attr(entity, 'unit_of_measurement') %}
+          {% set helper = source_helpers.get(entity, '') if source_helpers is mapping else '' %}
+          {% if source is none or source.state in ['unknown', 'unavailable'] %}
+            {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'unavailable'}] %}
+          {% elif not is_number(source.state) or unit not in ['°C', '°F', 'K'] %}
+            {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'invalid'}] %}
+          {% elif helper is not string or helper is not match('^input_datetime[.](?!_)[a-z0-9_]+(?<!_)$')
+                  or states(helper) in ['unknown', 'unavailable']
+                  or not state_attr(helper, 'has_date') or not state_attr(helper, 'has_time')
+                  or not is_number(state_attr(helper, 'timestamp'))
+                  or source_helpers.values() | select('equalto', helper) | list | count != 1 %}
+            {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'helper'}] %}
+          {% else %}
+            {% set seen = namespace(value=(source.last_reported if source.last_reported > source.last_updated
+                                           else source.last_changed).timestamp()) %}
+            {% set old = trigger.from_state | default(none) if trigger.id == 'source_changed' else none %}
+            {% if trigger.entity_id | default('') == entity and old is not none
+                  and old.last_changed == source.last_changed
+                  and old.attributes.get('unit_of_measurement') == unit %}
+              {% set previous = (old.last_reported if old.last_reported > old.last_updated
+                                 else old.last_changed).timestamp() %}
+              {% set seen.value = [seen.value, previous] | max %}
+            {% endif %}
+            {% set stored = state_attr(helper, 'timestamp') | float %}
+            {% set current_time = now().timestamp() %}
+            {% if source.last_changed.timestamp() <= stored <= current_time %}
+              {% set seen.value = [seen.value, stored] | max %}
+            {% endif %}
+            {% set value = source.state | float %}
+            {% set temperature = (value - 32) * 5 / 9 if unit == '°F'
+                                 else value - 273.15 if unit == 'K' else value %}
+            {% set kind = 'ok' if 0 <= current_time - seen.value < source_timeout | float * 60 else 'expired' %}
+            {% set ns.rows = ns.rows + [{'entity': entity, 'kind': kind, 'temperature': temperature,
+                                        'helper': helper, 'seen': seen.value, 'stored': stored}] %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.rows }}
+  - repeat:
+      for_each: "{{ source_samples }}"
+      sequence:
+        - condition: template
+          value_template: >
+            {{ repeat.item.kind in ['ok', 'expired']
+               and repeat.item.seen != repeat.item.stored
+               and repeat.item.seen <= now().timestamp() }}
+        - action: input_datetime.set_datetime
+          continue_on_error: true
+          target:
+            entity_id: "{{ repeat.item.helper }}"
+          data:
+            timestamp: "{{ repeat.item.seen }}"
   # Keep one automation-owned summary, including when sources are removed on reload.
   - choose:
       - conditions:
@@ -183,29 +246,7 @@ actions:
         sequence:
           - variables:
               notification_id: "{{ this.entity_id ~ '_temperature_sources' }}"
-              # Same-value reports move last_reported only. Attribute writes move it with last_updated.
-              source_samples: &source_samples >
-                {% set ns = namespace(rows=[]) %}
-                {% for entity in source_entities | unique | list if entity not in target_entities %}
-                  {% set source = states[entity] %}
-                  {% set unit = state_attr(entity, 'unit_of_measurement') %}
-                  {% if source is none or source.state in ['unknown', 'unavailable'] %}
-                    {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'unavailable'}] %}
-                  {% elif not is_number(source.state) or unit not in ['°C', '°F', 'K'] %}
-                    {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'invalid'}] %}
-                  {% else %}
-                    {% set seen = source.last_reported if source.last_reported > source.last_updated else source.last_changed %}
-                    {% if 0 <= (now() - seen).total_seconds() < source_timeout | float * 60 %}
-                      {% set value = source.state | float %}
-                      {% set temperature = (value - 32) * 5 / 9 if unit == '°F'
-                                           else value - 273.15 if unit == 'K' else value %}
-                      {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'ok', 'temperature': temperature}] %}
-                    {% else %}
-                      {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'expired'}] %}
-                    {% endif %}
-                  {% endif %}
-                {% endfor %}
-                {{ ns.rows }}
+              source_samples: *source_samples
               source_issues: >
                 {% set ns = namespace(issues=[]) %}
                 {% for row in source_samples if notify_source_offline %}
@@ -213,6 +254,8 @@ actions:
                     {% set reason = 'Unavailable.' %}
                   {% elif row.kind == 'invalid' %}
                     {% set reason = 'Invalid temperature.' %}
+                  {% elif row.kind == 'helper' %}
+                    {% set reason = 'Timestamp helper missing, unavailable, invalid, or shared.' %}
                   {% elif row.kind == 'expired' %}
                     {% set reason = 'No temperature report for ' ~ source_timeout ~
                        (' minute.' if source_timeout | float == 1 else ' minutes.') %}

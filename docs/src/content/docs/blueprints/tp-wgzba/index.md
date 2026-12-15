@@ -13,7 +13,8 @@ supported radiator valves, or pause it when a door or window opens.
 
 To share one HA average across different SONOFF models, use
 [Shared average temperature](../sonoff-thermostatic/remote_temperature_average_link_sonoff_thermostatic/)
-(**Core 2025.10.0+**).
+(**Core 2025.10.0+**). This option requires one date-and-time helper per source;
+follow the helper setup in its guide.
 
 | You want to… | Sources → targets | Blueprint |
 | --- | --- | --- |

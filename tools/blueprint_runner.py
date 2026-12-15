@@ -119,6 +119,8 @@ class BlueprintRunner:
         trigger = {'id': trigger_id}
         if declaration['trigger'] == 'event':
             trigger['event'] = {'data': dict(entity_id=entity, old_state=old_state, new_state=new_state)}
+        elif declaration['trigger'] == 'state':
+            trigger.update(entity_id=entity, from_state=old_state, to_state=new_state)
         scope = dict(states=self.states, trigger=trigger, is_number=is_number,
                      now=lambda: self.clock,
                      is_state=lambda entity, value: self.states(entity) == value,
@@ -257,6 +259,12 @@ class BlueprintRunner:
                     key = call.get("data", {}).get("attribute", call.get("target", {}).get("entity_id"))
                     if key in self.fail:
                         raise self.failure_type(f"Injected service error: {key}")
+                    if call['action'] == 'input_datetime.set_datetime':
+                        entity = call['target']['entity_id']
+                        timestamp = float(call['data']['timestamp'])
+                        attributes = dict(self.states[entity]['attributes'], timestamp=timestamp)
+                        self.set_state(entity, datetime.fromtimestamp(timestamp, timezone.utc)
+                                       .strftime('%Y-%m-%d %H:%M:%S'), **attributes)
                 else:
                     raise AssertionError(f"Unsupported test action: {action}")
             except HandledServiceError as error:
