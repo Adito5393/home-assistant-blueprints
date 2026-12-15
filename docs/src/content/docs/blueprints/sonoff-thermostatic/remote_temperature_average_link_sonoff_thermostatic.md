@@ -53,9 +53,9 @@ Unavailable, nonnumeric, unsupported-unit, and expired readings are excluded.
 If none remain, updates stop until a valid source returns; the blueprint does
 not switch targets back to internal mode.
 
-Validity measures time since the temperature **state last changed**. Identical
-readings and attribute-only updates do not extend it. Expiration is checked
-every minute; restarting Home Assistant may extend validity.
+Validity measures time since the sensor last reported its temperature. A repeated
+identical reading extends it. An attribute-only update does not. Expiration is
+checked every minute; restarting Home Assistant may extend validity.
 
 Enable **Temperature source notifications** for one English persistent
 notification listing unavailable, invalid, or expired sources. It clears when

@@ -106,14 +106,32 @@ class SharedAverageTests(unittest.TestCase):
                 self.assertEqual([call["data"]["value"] for call in run.calls], [24] * 4 + [2400, 24, 2400, 24])
 
     def test_expiration_boundary_and_same_value_recovery(self):
-        """Expired sources stop writes and recover after an unavailable transition."""
-        # Attribute-only updates and repeated values preserve the source's last_changed clock.
+        """A repeated reading stays valid; an attribute update or a future clock does not."""
+        # last_reported counts only when it is newer than last_updated.
         run = average_runner(targets=TARGETS)
         run.inputs.update(source_entities=["sensor.source"], source_timeout=1)
         run.clock += timedelta(seconds=60)
-        run.set_state("sensor.source", "20", "°C", battery=90)
         run.fire("periodic_sync")
         self.assertEqual(run.calls, [])
+        run.set_state("sensor.source", "20", "°C")
+        run.fire("periodic_sync")
+        self.assertEqual(len(run.calls), len(TARGETS))
+        run.calls.clear()
+        run.clock += timedelta(seconds=60)
+        run.set_state("sensor.source", "20", "°C", battery=90)
+        run.inputs["notify_source_offline"] = True
+        run.fire("periodic_sync")
+        self.assertEqual([call["action"] for call in run.calls], ["persistent_notification.create"])
+        self.assertIn("sensor.source — No temperature report for 1 minute.", run.calls[0]["data"]["message"])
+        run.calls.clear()
+        ahead = run.clock + timedelta(minutes=5)
+        reported = run.states["sensor.source"]
+        reported["last_changed"] = reported["last_updated"] = reported["last_reported"] = ahead
+        run.fire("periodic_sync")
+        self.assertEqual([call["action"] for call in run.calls], ["persistent_notification.create"])
+        self.assertIn("No temperature report for 1 minute.", run.calls[0]["data"]["message"])
+        run.inputs["notify_source_offline"] = False
+        run.calls.clear()
         run.set_state("sensor.source", "unavailable", "°C")
         old = run.states["sensor.source"]
         new = run.set_state("sensor.source", "20", "°C")
@@ -415,7 +433,7 @@ class SourceNotificationTests(unittest.TestCase):
         self.assertEqual(alert["action"], "persistent_notification.create")
         self.assertIn("Bedroom — Unavailable.", alert["data"]["message"])
         self.assertIn("sensor.bad — Invalid temperature.", alert["data"]["message"])
-        self.assertIn("sensor.second — No temperature change for 60 minutes.", alert["data"]["message"])
+        self.assertIn("sensor.second — No temperature report for 60 minutes.", alert["data"]["message"])
         run.calls.clear()
         run.set_state("sensor.source", "21", "°C")
         run.fire("source_changed")

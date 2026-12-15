@@ -97,10 +97,19 @@ class BlueprintRunner:
         if unit is not None:
             attributes['unit_of_measurement'] = unit
         previous = self.states[entity]
-        last_changed = (previous['last_changed'] if previous and previous['state'] == str(value)
-                        else self.clock)
-        self.states[entity] = dict(state=str(value), attributes=attributes,
-                                   last_updated=self.clock, last_changed=last_changed)
+        state = str(value)
+        if previous and previous['state'] == state and previous['attributes'] == attributes:
+            # A repeated reading moves last_reported only, matching Home Assistant.
+            last_changed = previous['last_changed']
+            last_updated = previous['last_updated']
+        elif previous and previous['state'] == state:
+            last_changed = previous['last_changed']
+            last_updated = self.clock
+        else:
+            last_changed = self.clock
+            last_updated = self.clock
+        self.states[entity] = dict(state=state, attributes=attributes, last_reported=self.clock,
+                                   last_updated=last_updated, last_changed=last_changed)
         return self.states[entity]
 
     def fire(self, trigger_id, entity=None, old_state=None, new_state=None):

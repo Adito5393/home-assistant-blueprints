@@ -18,7 +18,7 @@ blueprint:
         boolean:
     source_timeout:
       name: Temperature validity period
-      description: Exclude a source when its temperature state has not changed for this long. Identical readings and attribute updates do not extend validity.
+      description: Exclude a source that has not reported a temperature for this long. An attribute-only update does not extend validity.
       default: 60
       selector:
         number:
@@ -183,25 +183,45 @@ actions:
         sequence:
           - variables:
               notification_id: "{{ this.entity_id ~ '_temperature_sources' }}"
+              # Same-value reports move last_reported only. Attribute writes move it with last_updated.
+              source_samples: &source_samples >
+                {% set ns = namespace(rows=[]) %}
+                {% for entity in source_entities | unique | list if entity not in target_entities %}
+                  {% set source = states[entity] %}
+                  {% set unit = state_attr(entity, 'unit_of_measurement') %}
+                  {% if source is none or source.state in ['unknown', 'unavailable'] %}
+                    {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'unavailable'}] %}
+                  {% elif not is_number(source.state) or unit not in ['°C', '°F', 'K'] %}
+                    {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'invalid'}] %}
+                  {% else %}
+                    {% set seen = source.last_reported if source.last_reported > source.last_updated else source.last_changed %}
+                    {% if 0 <= (now() - seen).total_seconds() < source_timeout | float * 60 %}
+                      {% set value = source.state | float %}
+                      {% set temperature = (value - 32) * 5 / 9 if unit == '°F'
+                                           else value - 273.15 if unit == 'K' else value %}
+                      {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'ok', 'temperature': temperature}] %}
+                    {% else %}
+                      {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'expired'}] %}
+                    {% endif %}
+                  {% endif %}
+                {% endfor %}
+                {{ ns.rows }}
               source_issues: >
                 {% set ns = namespace(issues=[]) %}
-                {% for entity in source_entities | unique | list if notify_source_offline %}
-                  {% if entity not in target_entities %}
-                    {% set source = states[entity] %}
+                {% for row in source_samples if notify_source_offline %}
+                  {% if row.kind == 'unavailable' %}
+                    {% set reason = 'Unavailable.' %}
+                  {% elif row.kind == 'invalid' %}
+                    {% set reason = 'Invalid temperature.' %}
+                  {% elif row.kind == 'expired' %}
+                    {% set reason = 'No temperature report for ' ~ source_timeout ~
+                       (' minute.' if source_timeout | float == 1 else ' minutes.') %}
+                  {% else %}
                     {% set reason = '' %}
-                    {% if source is none or source.state in ['unknown', 'unavailable'] %}
-                      {% set reason = 'Unavailable.' %}
-                    {% elif not is_number(source.state)
-                            or state_attr(entity, 'unit_of_measurement') not in ['°C', '°F', 'K'] %}
-                      {% set reason = 'Invalid temperature.' %}
-                    {% elif (now() - source.last_changed).total_seconds() >= source_timeout | float * 60 %}
-                      {% set reason = 'No temperature change for ' ~ source_timeout ~
-                         (' minute.' if source_timeout | float == 1 else ' minutes.') %}
-                    {% endif %}
-                    {% if reason != '' %}
-                      {% set ns.issues = ns.issues + ['- ' ~
-                         (state_attr(entity, 'friendly_name') or entity) ~ ' — ' ~ reason] %}
-                    {% endif %}
+                  {% endif %}
+                  {% if reason != '' %}
+                    {% set ns.issues = ns.issues + ['- ' ~
+                       (state_attr(row.entity, 'friendly_name') or row.entity) ~ ' — ' ~ reason] %}
                   {% endif %}
                 {% endfor %}
                 {{ ns.issues }}
@@ -290,20 +310,11 @@ actions:
                or (target_integration == 'mqtt' and mqtt_mode != '' and mqtt_temperature != ''
                    and states(mqtt_mode) in profile.mqtt_modes) }}
         - variables:
+            source_samples: *source_samples
             valid_temperatures: >
               {% set ns = namespace(values=[]) %}
-              {% set current_time = now() %}
-              {% for entity in source_entities | unique | list %}
-                {% set source = states[entity] %}
-                {% set unit = state_attr(entity, 'unit_of_measurement') %}
-                {% if source is not none and entity not in target_entities
-                      and is_number(source.state) and unit in ['°C', '°F', 'K']
-                      and 0 <= (current_time - source.last_changed).total_seconds() < source_timeout | float * 60 %}
-                  {% set value = source.state | float %}
-                  {% set temperature = (value - 32) * 5 / 9 if unit == '°F'
-                                       else value - 273.15 if unit == 'K' else value %}
-                  {% set ns.values = ns.values + [temperature] %}
-                {% endif %}
+              {% for row in source_samples if row.kind == 'ok' %}
+                {% set ns.values = ns.values + [row.temperature] %}
               {% endfor %}
               {{ ns.values }}
         - condition: template
