@@ -15,11 +15,21 @@ ATTRIBUTE_TARGETS = {("TP-WGZBA", "zha"): 0x7009, ("TRV-ZBL", "zha"): 0xFF02}
 TARGETS = tuple((model, integration) for model in MODELS for integration in ("zha", "mqtt"))
 
 
+HOUSEKEEPING = ("input_datetime.set_datetime", "persistent_notification.dismiss")
+HELPER_PROBLEMS = ("missing", "wrong_domain", "malformed", "non_string", "unavailable",
+                   "no_date", "no_time", "bad_timestamp", "shared")
+
+
 class AverageRunner(BlueprintRunner):
     @property
     def sync_calls(self):
-        """Keep target/notification assertions separate from timestamp storage writes."""
-        return [call for call in self.calls if call["action"] != "input_datetime.set_datetime"]
+        """Target writes and alerts, without timestamp storage or the dismiss of a clean run."""
+        return [call for call in self.calls if call["action"] not in HOUSEKEEPING]
+
+    @property
+    def actions(self):
+        """Every service action in call order, housekeeping included."""
+        return [call["action"] for call in self.calls]
 
 
 def add_source_helper(run, source, timestamp=None, helper=None):
@@ -30,6 +40,27 @@ def add_source_helper(run, source, timestamp=None, helper=None):
     run.set_state(helper, datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
                   has_date=True, has_time=True, timestamp=timestamp)
     return helper
+
+
+def break_helper(run, problem, source="sensor.source"):
+    """Give one source a helper fault from HELPER_PROBLEMS, leaving its temperature valid."""
+    helpers = run.inputs["source_helpers"]
+    helper = helpers[source]
+    if problem in ("missing", "wrong_domain", "malformed", "non_string"):
+        helpers[source] = {"missing": "input_datetime.missing", "wrong_domain": source,
+                           "malformed": "input_datetime.bad name", "non_string": []}[problem]
+    elif problem == "shared":
+        helpers["sensor.unselected"] = helper
+    else:
+        attributes = dict(run.states[helper]["attributes"])
+        if problem == "no_date":
+            attributes["has_date"] = False
+        elif problem == "no_time":
+            attributes["has_time"] = False
+        elif problem == "bad_timestamp":
+            attributes["timestamp"] = "nan"
+        run.set_state(helper, "unavailable" if problem == "unavailable" else "2026-01-01 00:00:00",
+                      **attributes)
 
 
 def average_runner(model="TRVZB", integration="zha", targets=None):
@@ -97,8 +128,7 @@ class SharedAverageTests(unittest.TestCase):
         for trigger in ("ha_started", "automation_reloaded", "periodic_sync", "source_changed"):
             run.calls.clear()
             run.fire(trigger)
-            writes = [call for call in run.sync_calls if call["action"] != "persistent_notification.dismiss"]
-            self.assertEqual(len(writes), len(TARGETS))
+            self.assertEqual(len(run.sync_calls), len(TARGETS))
         self.assertEqual(run.doc["mode"], "queued")
 
     def test_duplicate_sources_and_all_targets_own_sensors_are_excluded(self):
@@ -133,6 +163,7 @@ class SharedAverageTests(unittest.TestCase):
         run.clock += timedelta(seconds=60)
         run.fire("periodic_sync")
         self.assertEqual(run.sync_calls, [])
+        run.calls.clear()
         run.set_state("sensor.source", "20", "°C")
         run.fire("periodic_sync")
         self.assertEqual(run.calls[0]["action"], "input_datetime.set_datetime")
@@ -171,7 +202,7 @@ class SharedAverageTests(unittest.TestCase):
         run.fire("periodic_sync")
         self.assertEqual(run.calls[0]["action"], "input_datetime.set_datetime")
         self.assertEqual(run.calls[0]["data"], {"timestamp": reported_at.timestamp()})
-        self.assertEqual(len(run.sync_calls), len(TARGETS) + 1)
+        self.assertEqual(len(run.sync_calls), len(TARGETS))
 
         for seconds, battery in ((1, 90), (59, 89), (60, 88)):
             run.calls.clear()
@@ -184,14 +215,13 @@ class SharedAverageTests(unittest.TestCase):
                     if trigger == "periodic_sync":
                         run.calls.clear()
                         run.fire(trigger)
-                    expected = (["persistent_notification.dismiss"]
-                                + ["number.set_value"] * 4
+                    expected = (["number.set_value"] * 4
                                 + ["zha.set_zigbee_cluster_attribute", "number.set_value"] * 2
                                 if seconds < 60 else ["persistent_notification.create"])
                     self.assertEqual([call["action"] for call in run.sync_calls], expected)
                     helper = run.inputs["source_helpers"]["sensor.source"]
                     self.assertEqual(run.states[helper]["attributes"]["timestamp"], reported_at.timestamp())
-                    self.assertEqual(run.calls, run.sync_calls)
+                    self.assertNotIn("input_datetime.set_datetime", run.actions)
 
     def test_empty_source_or_target_selection_never_broadcasts(self):
         """Defensive empty inputs cannot send a temperature or broadcast a service call."""
@@ -210,7 +240,7 @@ class SharedAverageTests(unittest.TestCase):
         def expire_sources(runner, call):
             """Advance the clock after the first target receives its temperature."""
             # Remaining targets must not refresh an expired source group.
-            if call["action"] != "input_datetime.set_datetime":
+            if call["action"] not in HOUSEKEEPING:
                 runner.clock += timedelta(minutes=61)
 
         run.hook = expire_sources
@@ -248,7 +278,7 @@ class SourceTimestampTests(unittest.TestCase):
         run.calls.clear()
         run.clock = reported_at + timedelta(seconds=60)
         run.fire("periodic_sync")
-        self.assertEqual(run.calls, [])
+        self.assertEqual(run.actions, ["persistent_notification.dismiss"])
 
     def test_source_clocks_stay_independent_after_reordering_and_reload(self):
         run = average_runner()
@@ -278,42 +308,25 @@ class SourceTimestampTests(unittest.TestCase):
             self.assertEqual(run.states[helper]["attributes"]["timestamp"], reported.timestamp())
 
     def test_invalid_helpers_exclude_only_the_affected_source_and_explain_why(self):
-        for problem in ("missing", "wrong_domain", "malformed", "non_string", "unavailable",
-                        "no_date", "no_time", "bad_timestamp", "shared"):
+        for problem in HELPER_PROBLEMS:
             with self.subTest(problem=problem):
                 run = average_runner()
                 run.inputs["notify_source_offline"] = True
-                helpers = run.inputs["source_helpers"]
-                helper = helpers["sensor.source"]
-                if problem in ("missing", "wrong_domain", "malformed", "non_string"):
-                    helpers["sensor.source"] = {"missing": "input_datetime.missing",
-                                                "wrong_domain": "sensor.source",
-                                                "malformed": "input_datetime.bad name",
-                                                "non_string": []}[problem]
-                elif problem == "shared":
-                    helpers["sensor.unselected"] = helper
-                else:
-                    attributes = dict(run.states[helper]["attributes"])
-                    if problem == "no_date":
-                        attributes["has_date"] = False
-                    elif problem == "no_time":
-                        attributes["has_time"] = False
-                    elif problem == "bad_timestamp":
-                        attributes["timestamp"] = "nan"
-                    run.set_state(helper, "unavailable" if problem == "unavailable" else "2026-01-01 00:00:00",
-                                  **attributes)
+                break_helper(run, problem)
                 run.fire("periodic_sync")
                 self.assertIn("sensor.source — Timestamp helper", run.sync_calls[0]["data"]["message"])
                 self.assertEqual(run.sync_calls[1]["data"], {"value": 24})
                 self.assertEqual(run.calls, run.sync_calls)
 
-    def test_missing_or_nonmapping_helper_configuration_cannot_refresh_targets(self):
+    def test_missing_or_nonmapping_helper_configuration_alerts_without_refreshing_targets(self):
         for helpers in ({}, [], None):
             with self.subTest(helpers=helpers):
                 run = average_runner()
                 run.inputs["source_helpers"] = helpers
                 run.fire("periodic_sync")
-                self.assertEqual(run.calls, [])
+                self.assertEqual(run.actions, ["persistent_notification.create"])
+                for source in run.inputs["source_entities"]:
+                    self.assertIn(f"{source} — Timestamp helper", run.calls[0]["data"]["message"])
 
     def test_failed_helper_write_preserves_stored_state_and_allows_other_sources(self):
         run = average_runner()
@@ -598,7 +611,40 @@ class BoundSourceDispatchTests(unittest.TestCase):
 
 
 class SourceNotificationTests(unittest.TestCase):
-    """Verify one optional summary per automation, independent of target count or mode."""
+    """Verify one summary per automation, independent of target count or mode."""
+
+    def test_helper_faults_alert_with_notifications_off_while_other_issues_stay_silent(self):
+        """A helper setup error always shows; unavailable sources still follow the option."""
+        for problem in HELPER_PROBLEMS:
+            with self.subTest(problem=problem):
+                run = average_runner()
+                helper = run.inputs["source_helpers"]["sensor.source"]
+                mapping, stored = dict(run.inputs["source_helpers"]), run.states[helper]
+                break_helper(run, problem)
+                run.fire("periodic_sync")
+                self.assertEqual([call["action"] for call in run.sync_calls],
+                                 ["persistent_notification.create", "number.set_value"])
+                self.assertIn("sensor.source — Timestamp helper", run.sync_calls[0]["data"]["message"])
+                self.assertEqual(run.sync_calls[1]["data"], {"value": 24})
+
+                # Neither source's own outage hides the helper fault or adds an opt-in line.
+                run.calls.clear()
+                run.set_state("sensor.source", "unavailable", "°C")
+                run.set_state("sensor.second", "unavailable", "°C")
+                run.fire("periodic_sync")
+                self.assertEqual(run.actions, ["persistent_notification.create"])
+                self.assertEqual(run.calls[0]["data"]["message"],
+                                 "- sensor.source — Timestamp helper missing, unavailable, invalid, or shared.")
+
+                # Repairing the helper clears the alert without a reload.
+                run.calls.clear()
+                run.inputs["source_helpers"] = mapping
+                run.states[helper] = stored
+                run.set_state("sensor.source", "20", "°C")
+                run.fire("periodic_sync")
+                self.assertIn("persistent_notification.dismiss", run.actions)
+                self.assertEqual([call["action"] for call in run.sync_calls], ["number.set_value"])
+                self.assertEqual(run.sync_calls[0]["data"], {"value": 20})
 
     def test_offline_invalid_and_expired_summary_recovers_and_clears(self):
         """Report distinct source issues even when every target has no usable reading."""
@@ -606,6 +652,7 @@ class SourceNotificationTests(unittest.TestCase):
         run = average_runner(targets=TARGETS)
         run.inputs.update(notify_source_offline=True, source_entities=["sensor.source", "sensor.bad", "sensor.second"])
         run.set_state("sensor.bad", "bad", "°C")
+        add_source_helper(run, "sensor.bad")
         run.clock += timedelta(minutes=61)
         run.set_state("sensor.source", "unavailable", "°C", friendly_name="Bedroom")
         run.fire("periodic_sync")
@@ -624,8 +671,9 @@ class SourceNotificationTests(unittest.TestCase):
         run.calls.clear()
         run.inputs["source_entities"] = ["sensor.source"]
         run.fire("automation_reloaded")
-        self.assertEqual(run.sync_calls[0]["action"], "persistent_notification.dismiss")
-        self.assertEqual(len(run.sync_calls), len(TARGETS) + 1)
+        self.assertIn("persistent_notification.dismiss", run.actions)
+        self.assertEqual([call["action"] for call in run.sync_calls],
+                         ["number.set_value"] * 4 + ["zha.set_zigbee_cluster_attribute", "number.set_value"] * 2)
 
     def test_disabled_notifications_clear_on_reload_even_in_local_mode(self):
         """Saving the disabled option clears the existing summary without temperature writes."""
@@ -639,7 +687,7 @@ class SourceNotificationTests(unittest.TestCase):
         run.calls.clear()
         run.inputs["notify_source_offline"] = False
         run.fire("automation_reloaded")
-        self.assertEqual([call["action"] for call in run.sync_calls], ["persistent_notification.dismiss"])
+        self.assertEqual(run.actions, ["persistent_notification.dismiss"])
 
     def test_notification_failure_does_not_block_any_temperature_target(self):
         """Failing the optional summary cannot prevent normal mixed-model synchronization."""
@@ -649,4 +697,4 @@ class SourceNotificationTests(unittest.TestCase):
         run.fail.add(None)
         run.fire("periodic_sync")
         self.assertEqual(len(run.errors), 1)
-        self.assertEqual(len(run.sync_calls), len(TARGETS) + 1)
+        self.assertEqual(len(run.sync_calls), len(TARGETS))

@@ -183,22 +183,23 @@ conditions:
 actions:
   - variables:
       # Remember reports before an attribute write replaces their last_reported timestamp.
+      # Check the helper first: a setup fault must not hide behind the source's own state.
       source_samples: &source_samples >
         {% set ns = namespace(rows=[]) %}
         {% for entity in source_entities | unique | list if entity not in target_entities %}
           {% set source = states[entity] %}
           {% set unit = state_attr(entity, 'unit_of_measurement') %}
           {% set helper = source_helpers.get(entity, '') if source_helpers is mapping else '' %}
-          {% if source is none or source.state in ['unknown', 'unavailable'] %}
+          {% if helper is not string or helper is not match('^input_datetime[.](?!_)[a-z0-9_]+(?<!_)$')
+                or states(helper) in ['unknown', 'unavailable']
+                or not state_attr(helper, 'has_date') or not state_attr(helper, 'has_time')
+                or not is_number(state_attr(helper, 'timestamp'))
+                or source_helpers.values() | select('equalto', helper) | list | count != 1 %}
+            {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'helper'}] %}
+          {% elif source is none or source.state in ['unknown', 'unavailable'] %}
             {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'unavailable'}] %}
           {% elif not is_number(source.state) or unit not in ['°C', '°F', 'K'] %}
             {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'invalid'}] %}
-          {% elif helper is not string or helper is not match('^input_datetime[.](?!_)[a-z0-9_]+(?<!_)$')
-                  or states(helper) in ['unknown', 'unavailable']
-                  or not state_attr(helper, 'has_date') or not state_attr(helper, 'has_time')
-                  or not is_number(state_attr(helper, 'timestamp'))
-                  or source_helpers.values() | select('equalto', helper) | list | count != 1 %}
-            {% set ns.rows = ns.rows + [{'entity': entity, 'kind': 'helper'}] %}
           {% else %}
             {% set seen = namespace(value=(source.last_reported if source.last_reported > source.last_updated
                                            else source.last_changed).timestamp()) %}
@@ -238,52 +239,48 @@ actions:
             entity_id: "{{ repeat.item.helper }}"
           data:
             timestamp: "{{ repeat.item.seen }}"
-  # Keep one automation-owned summary, including when sources are removed on reload.
+  # Keep one automation-owned summary. Helper faults always show; other issues follow the option.
+  - variables:
+      notification_id: "{{ this.entity_id ~ '_temperature_sources' }}"
+      source_samples: *source_samples
+      source_issues: >
+        {% set ns = namespace(issues=[]) %}
+        {% for row in source_samples if notify_source_offline or row.kind == 'helper' %}
+          {% if row.kind == 'unavailable' %}
+            {% set reason = 'Unavailable.' %}
+          {% elif row.kind == 'invalid' %}
+            {% set reason = 'Invalid temperature.' %}
+          {% elif row.kind == 'helper' %}
+            {% set reason = 'Timestamp helper missing, unavailable, invalid, or shared.' %}
+          {% elif row.kind == 'expired' %}
+            {% set reason = 'No temperature report for ' ~ source_timeout ~
+               (' minute.' if source_timeout | float == 1 else ' minutes.') %}
+          {% else %}
+            {% set reason = '' %}
+          {% endif %}
+          {% if reason != '' %}
+            {% set ns.issues = ns.issues + ['- ' ~
+               (state_attr(row.entity, 'friendly_name') or row.entity) ~ ' — ' ~ reason] %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.issues }}
+  # Dismiss on every clean run: a template cannot see whether the summary is still showing.
   - choose:
       - conditions:
           - condition: template
-            value_template: "{{ notify_source_offline or trigger.id == 'automation_reloaded' }}"
+            value_template: "{{ source_issues | count > 0 }}"
         sequence:
-          - variables:
-              notification_id: "{{ this.entity_id ~ '_temperature_sources' }}"
-              source_samples: *source_samples
-              source_issues: >
-                {% set ns = namespace(issues=[]) %}
-                {% for row in source_samples if notify_source_offline %}
-                  {% if row.kind == 'unavailable' %}
-                    {% set reason = 'Unavailable.' %}
-                  {% elif row.kind == 'invalid' %}
-                    {% set reason = 'Invalid temperature.' %}
-                  {% elif row.kind == 'helper' %}
-                    {% set reason = 'Timestamp helper missing, unavailable, invalid, or shared.' %}
-                  {% elif row.kind == 'expired' %}
-                    {% set reason = 'No temperature report for ' ~ source_timeout ~
-                       (' minute.' if source_timeout | float == 1 else ' minutes.') %}
-                  {% else %}
-                    {% set reason = '' %}
-                  {% endif %}
-                  {% if reason != '' %}
-                    {% set ns.issues = ns.issues + ['- ' ~
-                       (state_attr(row.entity, 'friendly_name') or row.entity) ~ ' — ' ~ reason] %}
-                  {% endif %}
-                {% endfor %}
-                {{ ns.issues }}
-          - choose:
-              - conditions:
-                  - condition: template
-                    value_template: "{{ source_issues | count > 0 }}"
-                sequence:
-                  - action: persistent_notification.create
-                    continue_on_error: true
-                    data:
-                      notification_id: "{{ notification_id }}"
-                      title: SONOFF remote temperature alert
-                      message: "{{ source_issues | join('\n') }}"
-            default:
-              - action: persistent_notification.dismiss
-                continue_on_error: true
-                data:
-                  notification_id: "{{ notification_id }}"
+          - action: persistent_notification.create
+            continue_on_error: true
+            data:
+              notification_id: "{{ notification_id }}"
+              title: SONOFF remote temperature alert
+              message: "{{ source_issues | join('\n') }}"
+    default:
+      - action: persistent_notification.dismiss
+        continue_on_error: true
+        data:
+          notification_id: "{{ notification_id }}"
   - repeat:
       for_each: "{{ target_devices }}"
       sequence:
