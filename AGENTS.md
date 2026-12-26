@@ -1,5 +1,20 @@
 # Repository Guidelines
 
+## Fork Scope
+
+This fork (`origin`, working branch `dev2`) uses only one blueprint:
+`automation/sonoff/remote_temperature_average_link_sonoff_thermostatic.yaml`,
+tested by `tests/test_remote_temperature_average_link_sonoff_thermostatic.py`.
+Review, audit, and change only these two files unless the user asks otherwise.
+
+Do not delete or edit the other blueprints, their tests, `README.md`, or
+`docs/`. They stay identical to `upstream`
+(`https://github.com/viys/home-assistant-blueprints`, branch `dev`) so upstream
+merges stay clean. Change `tests/common/` only when the target blueprint's
+tests need it, and still run the full test suite, because those utilities are
+shared. When checking upstream, report only commits that touch the target
+blueprint, its test file, or `tests/common/`.
+
 ## Project Structure & Module Organization
 
 This repository contains Home Assistant automation blueprints for SONOFF devices. Blueprint definitions live in `automation/sonoff/`, with one `.yaml` file per user-facing automation. `README.md` is the catalogue and import guide: it gives a brief user-facing summary of each blueprint and provides Home Assistant import, GitHub, and raw-download links. Keep device-specific additions in the existing vendor directory; add a new top-level directory only when introducing another vendor or automation family.
